@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Gesture Share — Usage Analytics</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel-border: #262b36;
+    --text: #e9ecf1;
+    --muted: #8b93a3;
+    --accent: #4da3ff;
+    --accent2: #ff5cad;
+    --good: #35d18b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 28px 36px 60px;
+  }
+  header { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 6px; }
+  h1 { font-size: 24px; margin: 0; font-weight: 600; }
+  .subtitle { color: var(--muted); font-size: 14px; margin: 4px 0 26px; }
+  .live-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--good); margin-right: 6px; box-shadow: 0 0 8px var(--good); animation: pulse 1.6s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1;} 50%{opacity:.35;} }
+  .status { font-size: 13px; color: var(--muted); }
+
+  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-bottom: 28px; }
+  .metric-card { background: var(--panel); border: 1px solid var(--panel-border); border-radius: 12px; padding: 18px 20px; }
+  .metric-card .label { color: var(--muted); font-size: 13px; margin-bottom: 6px; }
+  .metric-card .value { font-size: 30px; font-weight: 700; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 18px; margin-bottom: 22px; }
+  .panel { background: var(--panel); border: 1px solid var(--panel-border); border-radius: 12px; padding: 20px 22px; }
+  .panel h2 { font-size: 15px; font-weight: 600; margin: 0 0 14px; color: var(--text); }
+  canvas { max-height: 260px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--panel-border); }
+  th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--panel); }
+  .table-wrap { max-height: 360px; overflow-y: auto; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .badge.desktop { background: rgba(77,163,255,.15); color: var(--accent); }
+  .badge.presentation { background: rgba(255,92,173,.15); color: var(--accent2); }
+
+  .empty-state { text-align: center; padding: 80px 20px; color: var(--muted); }
+  .empty-state code { background: var(--panel); padding: 2px 8px; border-radius: 6px; color: var(--accent); }
+</style>
+</head>
+<body>
+
+<header>
+  <div>
+    <h1>Gesture Share — Usage Analytics</h1>
+    <div class="subtitle">Every gesture action is logged, so the controller's own usage can be analyzed like any other dataset.</div>
+  </div>
+  <div class="status"><span class="live-dot"></span>Live — auto-refreshing every 2s &nbsp;·&nbsp; source: <code id="log-path">{{ log_path }}</code></div>
+</header>
+
+<div id="empty-state" class="empty-state" style="display:none;">
+  No log data yet. Run <code>gesture_control.py</code> or <code>presentation.py</code> for a bit first —
+  it writes to <code>gesture_log.csv</code> automatically as you gesture.
+</div>
+
+<div id="dashboard-content">
+  <div class="metrics">
+    <div class="metric-card"><div class="label">Total Gesture Events</div><div class="value" id="m-total">—</div></div>
+    <div class="metric-card"><div class="label">Unique Gestures Used</div><div class="value" id="m-unique">—</div></div>
+    <div class="metric-card"><div class="label">Session Span (min)</div><div class="value" id="m-span">—</div></div>
+  </div>
+
+  <div class="grid">
+    <div class="panel"><h2>Which gesture is used most?</h2><canvas id="chart-gesture"></canvas></div>
+    <div class="panel"><h2>Which action is triggered most?</h2><canvas id="chart-action"></canvas></div>
+  </div>
+
+  <div class="grid">
+    <div class="panel"><h2>Desktop vs Presentation mode split</h2><canvas id="chart-mode"></canvas></div>
+    <div class="panel"><h2>Usage over time</h2><canvas id="chart-timeline"></canvas></div>
+  </div>
+
+  <div class="grid">
+    <div class="panel"><h2>Volume level over time</h2><canvas id="chart-volume"></canvas></div>
+    <div class="panel"><h2>Brightness level over time</h2><canvas id="chart-brightness"></canvas></div>
+  </div>
+
+  <div class="panel">
+    <h2>Raw event log (most recent 50)</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Timestamp</th><th>Mode</th><th>Gesture</th><th>Action</th><th>Value</th></tr></thead>
+        <tbody id="log-table-body"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+const COLORS = ['#4da3ff', '#ff5cad', '#35d18b', '#ffcc4d', '#a78bfa', '#ff8a5c', '#5ce1ff', '#f472b6'];
+let charts = {};
+
+function makeBarChart(ctx, labels, values) {
+  return new Chart(ctx, {
+    type: 'bar',
+    data: { labels, datasets: [{ data: values, backgroundColor: COLORS, borderRadius: 6 }] },
+    options: {
+      responsive: true, maintainAspectRatio: true,
+      plugins: { legend: { display: false } },
+      scales: {
+        x: { ticks: { color: '#8b93a3' }, grid: { color: '#262b36' } },
+        y: { ticks: { color: '#8b93a3' }, grid: { color: '#262b36' }, beginAtZero: true }
+      }
+    }
+  });
+}
+
+function makeLineChart(ctx, labels, values, color) {
+  return new Chart(ctx, {
+    type: 'line',
+    data: { labels, datasets: [{ data: values, borderColor: color, backgroundColor: color + '33', fill: true, tension: 0.3, pointRadius: 2 }] },
+    options: {
+      responsive: true, maintainAspectRatio: true,
+      plugins: { legend: { display: false } },
+      scales: {
+        x: { ticks: { color: '#8b93a3', maxTicksLimit: 8 }, grid: { color: '#262b36' } },
+        y: { ticks: { color: '#8b93a3' }, grid: { color: '#262b36' } }
+      }
+    }
+  });
+}
+
+function updateOrCreate(key, ctxId, type, labels, values, color) {
+  if (charts[key]) {
+    charts[key].data.labels = labels;
+    charts[key].data.datasets[0].data = values;
+    charts[key].update('none');
+  } else {
+    const ctx = document.getElementById(ctxId).getContext('2d');
+    charts[key] = type === 'bar' ? makeBarChart(ctx, labels, values) : makeLineChart(ctx, labels, values, color);
+  }
+}
+
+async function refresh() {
+  let res, data;
+  try {
+    res = await fetch('/api/data/');
+    data = await res.json();
+  } catch (e) {
+    return; // network hiccup — just try again on next tick
+  }
+
+  if (!data.has_data) {
+    document.getElementById('empty-state').style.display = 'block';
+    document.getElementById('dashboard-content').style.display = 'none';
+    return;
+  }
+  document.getElementById('empty-state').style.display = 'none';
+  document.getElementById('dashboard-content').style.display = 'block';
+
+  document.getElementById('m-total').textContent = data.total_events;
+  document.getElementById('m-unique').textContent = data.unique_gestures;
+  document.getElementById('m-span').textContent = data.session_minutes;
+
+  updateOrCreate('gesture', 'chart-gesture', 'bar', data.gesture_counts.labels, data.gesture_counts.values);
+  updateOrCreate('action', 'chart-action', 'bar', data.action_counts.labels, data.action_counts.values);
+  updateOrCreate('mode', 'chart-mode', 'bar', data.mode_counts.labels, data.mode_counts.values);
+  updateOrCreate('timeline', 'chart-timeline', 'line', data.timeline.labels, data.timeline.values, '#4da3ff');
+  updateOrCreate('volume', 'chart-volume', 'line', data.volume_series.labels, data.volume_series.values, '#ff5cad');
+  updateOrCreate('brightness', 'chart-brightness', 'line', data.brightness_series.labels, data.brightness_series.values, '#ffcc4d');
+
+  const tbody = document.getElementById('log-table-body');
+  tbody.innerHTML = data.recent_rows.map(r => `
+    <tr>
+      <td>${r.timestamp}</td>
+      <td><span class="badge ${r.mode}">${r.mode}</span></td>
+      <td>${r.gesture}</td>
+      <td>${r.action}</td>
+      <td>${r.value}</td>
+    </tr>`).join('');
+}
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+
+</body>
+</html>
